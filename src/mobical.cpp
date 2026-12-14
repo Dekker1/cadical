@@ -54,6 +54,7 @@ static const char *USAGE =
 "\n"
 "  -L[ ]<r>          execute '<r>' runs\n"
 "  -X[ ]<r>          execute '<r>' bugs\n"
+"  -S[ ]<r>          loop shrink at most '<r>' times [default 100]\n"
 "\n"
 "Fix solver options independent of the (generated) trace content:\n"
 "\n"
@@ -555,6 +556,7 @@ enum CallType : uint64_t {
   DISCONNECT,
   OBSERVE,
   UNOBSERVE,
+  OBSERVEPROP,
   RESET_OBSERVED,
   IS_DECISION,
   IS_WITNESS,
@@ -647,6 +649,7 @@ enum CallType : uint64_t {
   CALL_TYPE_CASE (CONNECT                    , 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0) \
   CALL_TYPE_CASE (DISCONNECT                 , 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0) \
   CALL_TYPE_CASE (OBSERVE                    , 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0) \
+  CALL_TYPE_CASE (OBSERVEPROP                , 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0) \
   CALL_TYPE_CASE (UNOBSERVE                  , 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0) \
   CALL_TYPE_CASE (RESET_OBSERVED             , 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0) \
   CALL_TYPE_CASE (IS_DECISION                , 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0) \
@@ -954,6 +957,7 @@ class Mobical : public Handler {
   friend struct ObserveCall;
   friend struct UnObserveCall;
   friend struct ResetObservedCall;
+  friend struct ObservePropagateCall;
 
   /*----------------------------------------------------------------------*/
 
@@ -991,6 +995,7 @@ class Mobical : public Handler {
   bool shrinking = false; // In the middle of shrinking.
   bool running = false;   // In the middle of running.
   int summary = -1;
+  size_t loop_limit = 100;
 
   int64_t time_limit = DEFAULT_TIME_LIMIT;   // in seconds, none if zero
   int64_t space_limit = DEFAULT_SPACE_LIMIT; // in MB, none if zero
@@ -2070,6 +2075,23 @@ public:
     assert (mobical.donot.catching || !s->external->observed (lit));
     MLOG ("adding observed " << lit << std::endl);
     s->add_observed_var (lit);
+    observed_map[abs (lit)] = true;
+    return true;
+  }
+
+  bool add_observed_and_propagate (int lit) {
+    if (observed_map[abs (lit)]) {
+      MLOG ("ignore already observed " << lit << std::endl);
+      return false;
+    }
+    if (s->is_witness (lit)) {
+      MLOG ("ignore tainted " << lit << std::endl);
+      return false;
+    }
+    assert (mobical.donot.catching || !value_map[lit]);
+    assert (mobical.donot.catching || !s->external->observed (lit));
+    MLOG ("adding observed and propagate" << lit << std::endl);
+    s->add_and_propagate_observed_var (lit);
     observed_map[abs (lit)] = true;
     return true;
   }
@@ -3501,6 +3523,57 @@ struct ObserveCall : public Call {
   void print (ostream &o) { o << keyword () << ' ' << arg; }
   Call *copy () { return new ObserveCall (arg); }
   const char *keyword () { return "observe"; }
+};
+
+struct ObservePropagateCall : public Call {
+  ObservePropagateCall (int l) : Call (OBSERVEPROP, l) {
+    arg = l;
+  }
+  void execute (Solver *&s, ExtendMap *&extendmap, bool delay = false) {
+    Call::execute (s, extendmap, delay);
+    if (mobical.donot.mock_propagator) {
+      if (delay) {
+        ReplayPropagator *rp =
+            static_cast<ReplayPropagator *> (get_propagator (s));
+        assert (rp);
+        rp->push_action (this);
+      } else {
+#ifdef EXCEPTIONS
+        if (catching ()) {
+          try {
+            extend_map_by (s, extendmap, arg);
+            s->add_and_propagate_observed_var (map_arg (s, extendmap));
+          } catch (std::runtime_error &) {
+            caught ();
+          }
+        } else
+#endif
+          extend_map_by (s, extendmap, arg);
+          s->add_and_propagate_observed_var (map_arg (s, extendmap));
+      }
+    } else if (get_propagator (s)) {
+      assert (!delay);
+      MockPropagator *mp =
+          static_cast<MockPropagator *> (get_propagator (s));
+      assert (mp);
+#ifdef EXCEPTIONS
+      if (catching ()) {
+        try {
+          extend_map_by (s, extendmap, arg);
+          mp->add_observed_and_propagate (map_arg (s, extendmap));
+        } catch (std::runtime_error &) {
+          caught ();
+        }
+      } else
+#endif
+        extend_map_by (s, extendmap, arg);
+        mp->add_observed_and_propagate (map_arg (s, extendmap));
+    } else
+      caught ();
+  }
+  void print (ostream &o) { o << keyword () << ' ' << arg; }
+  Call *copy () { return new ObservePropagateCall (arg); }
+  const char *keyword () { return "observepropagate"; }
 };
 
 struct ForceBacktrackCall : public Call {
@@ -5552,6 +5625,9 @@ Call *Trace::find_option_by_prefix (const char *name) {
   Call *res = 0;
   for (size_t i = first_option (); i < last; i++) {
     Call *c = calls[i];
+    if (c->type != CallType::SET)
+      continue;
+    assert (c->name);
     if (res && strlen (res->name) < strlen (c->name))
       continue;
     if (has_prefix (name, c->name))
@@ -5565,6 +5641,8 @@ Call *Trace::find_option_by_name (const char *name) {
   Call *res = 0;
   for (size_t i = first_option (); i < last; i++) {
     Call *c = calls[i];
+    if (c->type != CallType::SET)
+      continue;
     if (!strcmp (c->name, name))
       res = c;
   }
@@ -6545,6 +6623,11 @@ void Trace::generate_violating (Random &random) {
     const int size = random.pick_int (0, SMALL);
     push_back (new ObserveCall (size));
     break;
+  }
+  case (CallType::OBSERVEPROP): {
+    const int size = random.pick_int (0, SMALL);
+    push_back (new ObserveCall (size));
+    break;    
   }
   case (CallType::UNOBSERVE): {
     // TODO: what max size makes sense?
@@ -7912,20 +7995,13 @@ void Trace::add_options (int expected) {
   Trace extended;
   size_t i = 0;
   Call *c;
-  for (; i < size (); i++) {
-    c = calls[i];
-#ifdef MOBICAL_MEMORY
-    if (!(c->type == CallType::INIT || c->type == CallType::MAXALLOC))
-#else
-    if (!(c->type == CallType::INIT))
-#endif
-    {
-      continue;
-    }
+  while (i < size ()) {
+    c = calls[i++];
     extended.push_back (c->copy ());
+    if (c->type == CallType::INIT)
+      break;
   }
-  while (i < size () && (c = calls[i])->type == CallType::SET)
-    extended.push_back (c->copy ()), i++;
+  // put new options right after init
   for (Options::const_iterator it = Options::begin ();
        it != Options::end (); it++) {
     const Option &o = *it;
@@ -7937,6 +8013,7 @@ void Trace::add_options (int expected) {
       continue;
     extended.push_back (new SetCall (o.name, o.def));
   }
+  // rest of trace
   while (i < size ())
     extended.push_back (calls[i++]->copy ());
   progress ();
@@ -8259,14 +8336,16 @@ void Trace::shrink (int expected) {
     VALUES
   };
 
+  assert (!mobical.donot.shrink.atall);
   mobical.shrinking = true;
+  size_t shrink_loops = 0;
 SHRINK_AGAIN:
   if (!mobical.notified.empty ()) {
     mobical.notified.clear ();
     mobical.terminal.erase_line_if_connected_otherwise_new_line ();
   }
+  shrink_loops++;
 
-  assert (!mobical.donot.shrink.atall);
   const size_t current_size = size ();
   if (!current_size)
     return;
@@ -8297,7 +8376,7 @@ SHRINK_AGAIN:
   if (!Signal::interrupted ())
     fork_and_execute ();
   cerr << flush;
-  if (current_size != size ())
+  if (shrink_loops < mobical.loop_limit && current_size != size ())
     goto SHRINK_AGAIN;
   mobical.shrinking = false;
 }
@@ -8684,6 +8763,19 @@ void Reader::parse () {
       if (second)
         error ("additional argument '%s' to 'observe'", second);
       c = new ObserveCall (lit);
+    } else if (!strcmp (keyword, "observepropagate")) {
+      if (!first)
+        error ("argument to 'observepropagate' missing");
+      if (!parse_int_str (first, lit))
+        error ("invalid argument '%s' to 'observepropagate'", first);
+      if (!lit || lit == INT_MIN) {
+        if (enforce)
+          error ("invalid argument '%s' to 'observepropagate'", first);
+        mobical.warning ("invalid argument '%s' to 'observepropagate'", first);
+      }
+      if (second)
+        error ("additional argument '%s' to 'observepropagate'", second);
+      c = new ObservePropagateCall (lit);
     } else if (!strcmp (keyword, "unobserve")) {
       if (!first)
         error ("argument to 'unobserve' missing");
@@ -9492,6 +9584,7 @@ void Reader::parse () {
       break;
 
     case CallType::OBSERVE:
+    case CallType::OBSERVEPROP:
     case CallType::UNOBSERVE:
     case CallType::RESET_OBSERVED:
       if (enforce && !connected)
@@ -9725,6 +9818,7 @@ int Mobical::main (int argc, char **argv) {
 
   int64_t limit = -1;
   int64_t bug_limit = -1;
+  int64_t loop_limit = -1;
   bool tracing = 0;
 
   // Error message in 'die' also uses colors.
@@ -10319,6 +10413,19 @@ int Mobical::main (int argc, char **argv) {
       if (!is_unsigned_str (argv[i] + 2) ||
           (bug_limit = atol (argv[i] + 2)) < 0)
         die ("invalid argument in '%s' (try '-h')", argv[i]);
+    } else if (!strcmp (argv[i], "-S")) {
+      if (loop_limit >= 0)
+        die ("multiple '-S' options (try '-h')");
+      if (++i == argc)
+        die ("argument to '-S' missing (try '-h')");
+      if (!is_unsigned_str (argv[i]) || (loop_limit = atol (argv[i])) < 0)
+        die ("invalid argument '%s' to '-S' (try '-h')", argv[i]);
+    } else if (argv[i][0] == '-' && argv[i][1] == 'S') {
+      if (loop_limit >= 0)
+        die ("multiple '-S' options (try '-h')");
+      if (!is_unsigned_str (argv[i] + 2) ||
+          (loop_limit = atol (argv[i] + 2)) < 0)
+        die ("invalid argument in '%s' (try '-h')", argv[i]);
     } else if (!strcmp (argv[i], "-F")) {
       if (++i == argc)
         die ("argument to '-F' missing (try '-h')");
@@ -10451,6 +10558,15 @@ int Mobical::main (int argc, char **argv) {
 
   if (!input_path && mobical.donot.extend_map)
     die ("can not use '--do-not-extend-map' without <input>");
+
+  if (mobical.donot.shrink.atall && loop_limit >= 0)
+    die ("can not combine '-S' and '--do-not-shrink'");
+
+  if (input_path && loop_limit >= 0 && !output_path)
+    die ("can not combine '-S' and input '%s' without output", input_path);
+
+  if (loop_limit >= 0)
+    mobical.loop_limit = loop_limit;
 
   /*----------------------------------------------------------------------*/
 

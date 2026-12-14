@@ -190,10 +190,12 @@ struct Internal {
   bool did_external_prop;     // true if ext. propagation happened
   bool external_prop_is_lazy; // true if the external propagator is lazy
   bool forced_backt_allowed;  // external propagator can force backtracking
-  bool observe_change_allowed;// external propagator can (un-)observe vars
+  bool observe_change_allowed; // external propagator can (un-)observe vars
+  bool observe_and_prop_allowed; // external propagator can observepropagate
   bool private_steps; // no notification of ext. prop during these steps
   vector<int> notification_trail; // vector used for notifying assignments
   vector<int> notify_model_trail; // vector used for check model
+  vector<int> poop_trail;      // propagator out-of-order part of the trail
   vector<int> tmp_elits;          // vector used for adding external clauses
   vector<int> tmp_eclause;        // vector used for adding external clauses
   vector<int> tmp_clause;         // vector used for adding external clauses
@@ -761,6 +763,8 @@ struct Internal {
   void search_assign_driving (int lit, Clause *reason);
   void search_assign_external (int lit);
   void search_assume_decision (int decision);
+  void search_assign_poo (int lit);
+  void search_assign_on_poo_trail (int lit, Clause *reason);
   static Clause *decision_reason;
   void assign_unit (int lit);
   bool propagate ();
@@ -852,6 +856,7 @@ struct Internal {
   int ask_decision ();
   bool ask_external_clause ();
   void add_observed_var (int ilit);
+  void add_and_propagate_observed_var (int ilit);
   void remove_observed_var (int ilit);
   bool observed (int ilit) const;
   bool is_decision (int ilit);
@@ -1494,7 +1499,7 @@ struct Internal {
   void assume (int);                  // New assumption literal.
   bool failed (int lit);              // Literal failed assumption?
   void reset_assumptions ();          // Reset after 'solve' call.
-  void sort_and_reuse_assumptions (); // reorder the assumptions in order to
+  bool sort_and_reuse_assumptions (); // reorder the assumptions in order to
                                       // reuse parts of the trail
   void failing ();                    // Prepare failed assumptions.
 
@@ -1712,7 +1717,7 @@ struct Internal {
     unsigned &ref = frozentab[idx];
     if (ref < UINT_MAX) {
       if (!--ref) {
-        if (relevanttab[idx]) {
+        if (external_prop && relevanttab[idx]) {
           LOG ("variable %d is observed, can not be completely molten",
                idx);
           ref++;

@@ -67,6 +67,7 @@ void ccadical_connect_external_propagator(CCaDiCaL *, CExternalPropagator prop);
 void ccadical_disconnect_external_propagator(CCaDiCaL *);
 
 void ccadical_add_observed_var(CCaDiCaL *, int var);
+void ccadical_add_and_propagate_observed_var(CCaDiCaL *, int lit);
 void ccadical_remove_observed_var(CCaDiCaL *, int var);
 void ccadical_reset_observed_vars(CCaDiCaL *);
 bool ccadical_is_decision(CCaDiCaL *, int lit);

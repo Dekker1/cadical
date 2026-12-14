@@ -280,8 +280,12 @@ void External::add (int elit) {
 
   if (elit)
     LOG ("adding external %d as internal %d", elit, ilit);
-  if (internal->external_prop)
-    internal->activating_all_new_imported_literals ();
+  /*
+  // This leads to a quadratic regression when adding new variables
+  // with a user propagator connected.
+   if (internal->external_prop)
+   internal->activating_all_new_imported_literals ();
+  */
   internal->add_original_lit (ilit);
 
   // Clean-up saved external literals once proof line is printed
@@ -506,6 +510,45 @@ void External::add_observed_var (int elit) {
   assigned.push_back (unit);
   propagator.notify_assignment (propagator.data, assigned.data (),
                                 assigned.size ());
+}
+
+void External::add_and_propagate_observed_var (int elit) {
+  assert (propagator.data);
+  assert (elit);
+  assert (elit != INT_MIN);
+  LOG("add and propagate observed var: %d",elit);
+  int eidx = abs (elit);
+ 
+  if (eidx >= (int64_t) is_observed.size ())
+    is_observed.resize (1 + (size_t) eidx, false);
+  assert (!is_observed[eidx]);
+    
+  reset_extended (); // tainting!
+
+  // internalize and in particular declares the variables
+  int ilit = internalize (elit);
+
+  LOG ("marking fresh %d as externally watched (ilit: %d)", eidx, ilit);
+
+  freeze (elit);
+  is_observed[eidx] = true;
+
+#ifndef NDEBUG
+  // the variable supposed to be fresh, so guaranteed that no backtrack
+  // happens and it has no assigned value yet
+  int level_before = internal->level;
+#endif
+  internal->add_observed_var (ilit);
+#ifndef NDEBUG
+  assert(!internal->val (ilit));
+  assert(internal->level == level_before);
+#endif
+  if (!internal->level) {
+    internal->search_assign_external(ilit);
+  } else {
+    // Propagator out of order variable with external reason
+    internal->search_assign_poo(ilit);
+  }
 }
 
 void External::remove_observed_var (int elit) {

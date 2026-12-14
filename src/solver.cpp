@@ -1267,12 +1267,14 @@ void Solver::disconnect_external_propagator () {
   REQUIRE (external->propagator.data,
            "can not disconnect propagator without a connected propagator");
   transition_to_steady_state ();
+  internal->external_prop = false; // to avoid notifications from here on
+  
   external->reset_observed_vars ();
 
   external->propagator = empty_propagator;
   external->trace_api_file = 0;
   internal->set_changed_val ();
-  internal->external_prop = false;
+  
   internal->external_prop_is_lazy = true;
   internal->notified = 0;
   LOG_API_CALL_END ("disconnect_external_propagator");
@@ -1294,6 +1296,22 @@ void Solver::add_observed_var (int idx) {
     transition_to_steady_state ();
   external->add_observed_var (idx);
   LOG_API_CALL_END ("observe", idx);
+}
+
+void Solver::add_and_propagate_observed_var (int elit) {
+  //TODO: add api_observe_prop to statistics and trace
+  TRACE (observe, "observe-propagate", elit);
+  REQUIRE_VALID_OR_SOLVING_STATE ();
+  REQUIRE_VALID_MOLTEN_LIT (elit);
+  // REQUIRE !val(elit) + REQUIRE (in_explain_reason_cb)
+  REQUIRE (external->propagator.data,
+           "can not observe and propagate variables without a connected propagator");
+  REQUIRE (internal->conflict || internal->observe_and_prop_allowed || !internal->level,
+           "can not observe and propagate variables outside of conflict analysis");
+  REQUIRE (!observed(elit),
+          "can not observe and propagate variables that are already observed");
+  external->add_and_propagate_observed_var(elit);
+  LOG_API_CALL_END ("observe-propagate", elit);
 }
 
 void Solver::remove_observed_var (int idx) {

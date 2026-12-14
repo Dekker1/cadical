@@ -78,6 +78,8 @@ int inline Internal::shrink_literal (int lit, int blevel,
 
   if (v->reason == external_reason) {
     assert (!opts.exteagerreasons);
+    return -1; //POO-TODO: support lower level poo during shrinking
+    size_t poo_size_before = poop_trail.size();
     int64_t before = stats.enlarge;
     Clause *res = learn_external_reason_clause (-lit, 0, true);
     if (before < stats.enlarge) {
@@ -85,9 +87,18 @@ int inline Internal::shrink_literal (int lit, int blevel,
       f = &flags(lit);
     }
     v->reason = res;
-     if (!v->reason) {
+    if (!v->reason) {
       assert (!v->level);
       return 0;
+    }
+    if (poo_size_before < poop_trail.size()) {
+      // POO-TODO: figure out where to insert these assignments on
+      // the trail...
+      // Ignore (delete) made observepropagate variables and 
+      // reset the reason to unexplained.
+      //v->reason = external_reason;
+      poop_trail.clear();
+      return -1;
     }
   }
   assert (v->reason != external_reason);
@@ -388,6 +399,7 @@ std::vector<int>::reverse_iterator Internal::minimize_and_shrink_block (
     const int idx = vidx (lit);
     blevel = vtab[idx].level;
     max_trail = vtab[idx].trail;
+    assert(vtab[idx].trail >= 0);
     LOG ("Block at level %i (first lit: %i)", blevel, lit);
 
     rend_block = rbegin_block;

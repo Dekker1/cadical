@@ -280,6 +280,9 @@ void ccadical_disconnect_external_propagator(CCaDiCaL *slv) {
 void ccadical_add_observed_var(CCaDiCaL *slv, int var) {
   ((Wrapper *)slv)->solver->add_observed_var(var);
 }
+void ccadical_add_and_propagate_observed_var(CCaDiCaL *slv, int lit) {
+  ((Wrapper *)slv)->solver->add_and_propagate_observed_var(lit);
+}
 void ccadical_remove_observed_var(CCaDiCaL *slv, int var) {
   ((Wrapper *)slv)->solver->remove_observed_var(var);
 }

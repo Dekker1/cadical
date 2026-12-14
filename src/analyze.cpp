@@ -304,6 +304,8 @@ inline void Internal::analyze_literal (int lit, int &open,
   if (v->reason == external_reason) {
     assert (!opts.exteagerreasons);
     int64_t before = stats.enlarge;
+    size_t psize_before = poop_trail.size();
+
     Clause* res = learn_external_reason_clause (-lit, 0, true);
     if (before < stats.enlarge) {
       v = &var(lit);
@@ -311,6 +313,27 @@ inline void Internal::analyze_literal (int lit, int &open,
     }
     
     v->reason = res;
+
+    if (poop_trail.size() > psize_before) {
+      if (!psize_before) psize_before = 1; // position 0 has 0 literal
+      // We need to register where the new out-of-order assignments belong on the trail
+      for (size_t i = psize_before; i < poop_trail.size(); i++) {      
+        assert(v->trail != 0);
+#ifdef LOGGING
+        int idx = abs(poop_trail[i]);
+        int old_trail = var(idx).trail;
+#endif
+        if (v->trail > 0) 
+          var(poop_trail[i]).trail = -(v->trail-1);
+        else {
+          // It explains a variable that is already on the poop trail
+          var(poop_trail[i]).trail = v->trail;
+        }
+#ifdef LOGGING        
+        LOG("*** poop position found for literal %d: %d -> %d",poop_trail[i],old_trail,var(idx).trail);
+#endif
+      }
+    }
 
     if (!v->reason) { // actually a unit
       --antecedent_size;
@@ -330,7 +353,6 @@ inline void Internal::analyze_literal (int lit, int &open,
 
   f->seen = true;
   analyzed.push_back (lit);
-
   assert (v->reason != external_reason);
   if (v->level < level)
     clause.push_back (lit);
@@ -343,8 +365,9 @@ inline void Internal::analyze_literal (int lit, int &open,
     l.seen.trail = v->trail;
   ++resolvent_size;
   LOG ("analyzed literal %d assigned at level %d", lit, v->level);
-  if (v->level == level)
+  if (v->level == level) {
     open++;
+  }
 }
 
 inline void Internal::analyze_reason (int lit, Clause *reason, int &open,
@@ -1157,6 +1180,9 @@ void Internal::analyze () {
   assert (lrat_chain.empty ());
 
   const auto &t = &trail;
+  const auto &poop = &poop_trail;
+  size_t next_poo = 0;      // idx+1 of literal to pick from trail (0: none)
+
   int i = (int) t->size (); // Start at end-of-trail.
   int open = 0;             // Seen but not processed on this level.
   int uip = 0;              // The first UIP literal.
@@ -1245,13 +1271,25 @@ void Internal::analyze () {
       analyze_reason (0, reason, open, resolvent_size, antecedent_size);
       conflict_size = antecedent_size - 1;
       assert (open > 1);
+      // POO-TODO: check what to do here
     }
 
     ++resolved;
-
     uip = 0;
     while (!uip) {
-      if (!i) {
+
+      next_poo = 0;
+      for (size_t p = 1; p < poop_trail.size (); p++) {
+        int plit = poop_trail[p];
+        // We repurpose the poison flag here, but will clean it up
+        // before minimization starts.
+        if (!flags(plit).poison && -var(plit).trail == i-1) {
+          next_poo = p;
+          break;
+        }
+      }
+
+      if (!i && !next_poo) {
         if (lazy_external_up_out_of_order_clause (uip))
           return;
         else if (unsat)
@@ -1271,10 +1309,27 @@ void Internal::analyze () {
           conflict_size = antecedent_size - 1;
           assert (open > 1);
           i = trail.size ();
+          // POO-TODO: check what to do here
         }
       }
-      assert (i > 0);
-      const int lit = (*t)[--i];
+      int lit = 0;
+
+      if (next_poo) {
+        lit = (*poop)[next_poo];
+        flags(lit).poison = true;
+        flags(lit).seen = true;
+#ifdef LOGGING
+        LOG ("*** next literal is from poo trail: %d",lit);
+#endif
+      } else {
+        assert (i > 0);         
+        lit = (*t)[--i];
+#ifdef LOGGING
+        LOG ("*** next literal is from real trail: %d (trail: %d, conflict level starts at %d)",lit,i+1,control[level].trail);
+#endif
+      }
+      assert(lit);
+      
       if (!flags (lit).seen)
         continue;
       if (var (lit).level == level)
@@ -1295,6 +1350,14 @@ void Internal::analyze () {
   }
   LOG ("first UIP %d", uip);
   clause.push_back (-uip);
+  
+  // Clean up posion from poo-trail:
+  for (auto const plit : poop_trail) {
+    if (!plit) continue;
+    if (!flags(plit).poison) LOG("*** Unused poo is found: %d (level: %d, trail: %d)",plit,var(plit).level,var(plit).trail);
+    assert (flags(plit).poison || var(plit).trail <= control[level].trail);
+    flags(plit).poison = false;
+  }
 
   // Update glue and learned (1st UIP literals) statistics.
   //
@@ -1328,6 +1391,41 @@ void Internal::analyze () {
   stats.learned_literals += size;
   stats.learned_clauses++;
   assert (glue < size);
+
+  if (poop_trail.size()) {
+    // All necessary external propagation steps over fresh variables are
+    // collected into the poo_trail. Here we merge them back to the actual
+    // trail of the solver, so backtracking can do business as usual.
+    
+    LOG(poop_trail, "*** Merging poo trail into real trail");
+ 
+    assert(poop_trail.size() > 1);
+
+    
+    vector<int> order (std::next (poop_trail.begin ()), poop_trail.end ());
+    std::stable_sort (order.begin (), order.end (), [this] (int a, int b) {
+      return -var (a).trail > -var (b).trail;
+    });
+
+    int target_idx = 0;
+    for (const int lit : order) {
+      target_idx = -var(lit).trail + 1;
+#ifdef LOGGING
+        LOG("*** inserting poo-literal %d to trail position %d",lit,target_idx);
+#endif
+      trail.insert(trail.begin() + static_cast<vector<int>::difference_type>(target_idx), lit);
+    }
+#ifdef LOGGING
+    LOG("*** remapping trail value of literals starting from position %d (%ld remapping step)",target_idx,trail.size()-target_idx);
+#endif
+    // Correct the trail value of the changed literals
+    assert(target_idx >= 0);
+    for (size_t i = target_idx; i < trail.size(); ++i) {
+      var (trail[i]).trail = i;
+    }
+
+    poop_trail.clear();
+  }
 
   // up to this point lrat_chain contains the proof for current clause in
   // reversed order. in minimize and shrink the clause is changed and
@@ -1425,9 +1523,8 @@ void Internal::analyze () {
 // possible cases:
 //   - the clause becomes empty (unsat must be answered)
 //   - the clause is a unit (backtrack and set the clause)
-//   - the clause is a new conflict on lower level and we restart the
+//   - the clause is a new conflict on lower level and we restart the analysis
 //   - the clause is a fake conflict with only one decision level
-//   analysis
 //
 // TODO: we do not really need to keep the clause longer than the conflict
 // analysis.

@@ -115,6 +115,11 @@ void Internal::add_observed_var (int ilit) {
   activating_all_new_imported_literals ();
 }
 
+void Internal::add_and_propagate_observed_var (int ilit) {
+ assert(false); //POO-TODO: unused at the moment, do we need it?
+ (void) ilit;
+}
+
 /*----------------------------------------------------------------------------*/
 //
 // Removing an observed variable should happen only once it is ensured
@@ -154,6 +159,8 @@ void Internal::remove_observed_var (int ilit) {
 // Supposed to be used only by mobical.
 //
 bool Internal::observed (int ilit) const {
+  if ((size_t) vidx (ilit) >= relevanttab.size ())
+    return false;
   assert ((size_t) vidx (ilit) < relevanttab.size ());
   return relevanttab[vidx (ilit)] > 0;
 }
@@ -408,7 +415,7 @@ bool Internal::external_propagate () {
         // variable is not assigned, it can be propagated
         if (!level) {
           Clause *res = learn_external_reason_clause (ilit, elit);
-#ifndef LOGGING
+#ifdef LOGGING
           LOG (res, "reason clause of external propagation of %d:", elit);
 #endif
           (void) res;
@@ -429,7 +436,7 @@ bool Internal::external_propagate () {
         int level_before = level;
         size_t assigned = num_assigned;
         Clause *res = learn_external_reason_clause (ilit, elit);
-#ifndef LOGGING
+#ifdef LOGGING
         LOG (res, "reason clause of external propagation of %d:", elit);
 #endif
         (void) res;
@@ -562,8 +569,8 @@ size_t Internal::best_literal_to_watch (int ignore, bool trail_over_level) {
 
     const int other_level = var (other).level;
     const signed char other_value = val (other);
-    const int other_trail = var (other).trail;
-
+    const int other_trail = abs(var (other).trail);
+  
     if (!lit ||                                         // no candidate yet.
         lit_value < other_value ||                      // -1 < 0 < 1
         (lit_value == other_value &&                    // Tie breaker:
@@ -638,19 +645,25 @@ void Internal::add_external_clause (int propagated_elit,
   assert (!from_propagator);
   force_no_backtrack = no_backtrack;
   from_propagator = true;
-
+                              
   int elit = 0;
 #ifndef NCONTRACTS
   bool propagated_lit_found = false;
+  size_t poo_size_before = poop_trail.size();
 #endif
 
   assert (tmp_elits.empty ());
-
+  
+  // FAILED-analysis will query propagated_elit in the satisfied polarity,
+  // so current_val < 0 is not covering all conflict analysis cases
+  const bool conflict_trigger = (propagated_elit && external->current_val (propagated_elit));
   while (true) {
     if (propagated_elit) {
       LOG_INTERACTION_FOR (cb_add_reason_clause_lit, propagated_elit);
+      observe_and_prop_allowed = conflict_trigger;
       elit = external->propagator.add_reason_clause_lit (
           external->propagator.data, propagated_elit);
+      observe_and_prop_allowed = false;
       LOG_INTERACTION_RETURN_FOR (cb_add_reason_clause_lit, propagated_elit,
                                   elit);
       CB_REQUIRE (!elit || external->observed (elit),
@@ -677,25 +690,116 @@ void Internal::add_external_clause (int propagated_elit,
       propagated_lit_found = true;
 #endif
 
-    CB_REQUIRE (
-        !propagated_elit || elit == propagated_elit ||
-            external->current_val (elit) < 0,
-        "cb_add_reason_clause_lit", elit,
-        "external reason clause must only contain falsified literals");
+    if (propagated_elit && elit != propagated_elit) {
+      CB_REQUIRE (external->current_val (elit) < 0,
+          "cb_add_reason_clause_lit", elit,
+          "external reason clause must only contain falsified literals");
 
-    CB_REQUIRE (!propagated_elit || elit == propagated_elit ||
-                    external->current_val (propagated_elit) < 0 || !level ||
-                    var (external->internalize (elit)).trail <
-                        var (external->internalize (propagated_elit)).trail,
-                "cb_add_reason_clause_lit", elit,
-                "external reason clause must respect the trail order (%d "
-                "was assigned after %d)",
-                elit, propagated_elit);
+      int propagated_elit_trail = var (external->internalize (propagated_elit)).trail;
+      int propagated_elit_level = var (external->internalize (propagated_elit)).level;
+      int reason_elit_trail = var (external->internalize (elit)).trail;
+      int reason_elit_level = var (external->internalize (elit)).level;
+
+      if (propagated_elit_trail < 0) {
+        if (reason_elit_trail < 0) {
+          assert(propagated_elit && elit != propagated_elit && propagated_elit_trail < 0 && reason_elit_trail < 0);
+          if (reason_elit_level > propagated_elit_level) {
+#ifdef LOGGING
+            LOG("*** Readjusting poo literal level %d -> %d due to propagated literal.",reason_elit_level,propagated_elit_level);
+#endif
+            var (external->internalize (elit)).level = propagated_elit_level;
+          }
+          if (propagated_elit_trail < reason_elit_trail) {
+#ifdef LOGGING
+            LOG("*** Readjusting poo literal %d trail %d -> %d due to propagated literal.",elit,reason_elit_trail,propagated_elit_trail);
+#endif
+            var (external->internalize (elit)).trail = propagated_elit_trail;
+          } 
+          // Poo -> Poo
+          CB_REQUIRE (external->current_val (propagated_elit) < 0 || !level ||
+                      var (external->internalize (elit)).trail <=
+                      var (external->internalize (propagated_elit)).trail,
+                  "cb_add_reason_clause_lit", elit,
+                  "external reason clause must respect the trail order (%d "
+                  "was assigned after %d)",
+                  elit, propagated_elit);
+
+        } else {
+          assert(propagated_elit && elit != propagated_elit && propagated_elit_trail < 0 && reason_elit_trail >= 0);
+          // Non-Poo -> Poo
+          // The trail of the propagated literal will be calculated only later, we can not check it here
+          assert(reason_elit_level <= propagated_elit_level);
+          if (abs(propagated_elit_trail) < reason_elit_trail-1) {
+#ifdef LOGGING
+            LOG("*** Readjusting poo literal %d trail %d -> %d due to propagating literal.",propagated_elit,propagated_elit_trail,-(reason_elit_trail)-1);
+#endif
+            var (external->internalize (propagated_elit)).trail = -(reason_elit_trail);
+          } 
+        }
+      } else {
+        if (reason_elit_trail < 0) {
+          assert(propagated_elit && elit != propagated_elit && propagated_elit_trail >= 0 && reason_elit_trail < 0);
+          if (reason_elit_level > propagated_elit_level) {
+#ifdef LOGGING
+            LOG("*** Readjusting poo literal level %d -> %d due to propagated literal.",reason_elit_level,propagated_elit_level);
+#endif
+            var (external->internalize (elit)).level = propagated_elit_level;
+          }
+          if (reason_elit_trail != -(propagated_elit_trail-1)) {
+#ifdef LOGGING
+            LOG("*** Readjusting poo literal %d trail %d -> %d due to propagated literal.",elit,reason_elit_trail, -(propagated_elit_trail-1));
+#endif
+            var (external->internalize (elit)).trail = -(propagated_elit_trail-1);
+          }
+          // Poo -> Non-poo
+          CB_REQUIRE (external->current_val (propagated_elit) < 0 || !level ||
+                      var (external->internalize (elit)).trail <
+                          var (external->internalize (propagated_elit)).trail,
+                  "cb_add_reason_clause_lit", elit,
+                  "external reason clause must respect the trail order (%d "
+                  "was assigned after %d)",
+                  elit, propagated_elit);
+
+        } else {
+          assert(propagated_elit && elit != propagated_elit && propagated_elit_trail >= 0 && reason_elit_trail >= 0);
+          // Nothing to adjust
+          LOG("*** NO-poo literal %d trail %d (level %d) vs No-POO propagated literal %d trail %d (level %d).",elit,reason_elit_trail,reason_elit_level, propagated_elit,propagated_elit_trail,propagated_elit_level);
+          // Non-Poo -> Non-poo
+          // root level falsified literals will anyway get simplified out, we can safely ignore them here
+          CB_REQUIRE (!reason_elit_level || external->current_val (propagated_elit) < 0 || !level ||
+                      var (external->internalize (elit)).trail <
+                          var (external->internalize (propagated_elit)).trail,
+                  "cb_add_reason_clause_lit", elit,
+                  "external reason clause must respect the trail order (%d "
+                  "was assigned after %d)",
+                  elit, propagated_elit);
+        }
+      }
+
+    }
   }
   CB_REQUIRE (
       !propagated_elit || propagated_lit_found, "cb_add_reason_clause_lit",
       elit, "external reason clause must contain the propagated literal.");
-
+#ifndef NCONTRACTS
+  if (poo_size_before < poop_trail.size()) {
+    assert(propagated_elit);
+    // All fresh observepropagate variable must be used in the current reason
+    if (!poo_size_before) poo_size_before = 1; // elem 0 is dummy
+    bool poo_found = false;
+    for (size_t i = poo_size_before; i < poop_trail.size(); ++i) {
+      int poo_lit = poop_trail[i];
+      for (const auto& celit : tmp_elits) {
+        if (external->internalize (celit) == -poo_lit) {
+          poo_found = true;
+          break;
+        }
+      }
+      CB_REQUIRE (poo_found, "cb_add_reason_clause_lit", elit, 
+        "external reason clause must contain all newly introduced variables");
+    }
+  }
+#endif
   // copy the state from adding clauses to enable adding external clauses
   // everywhere.
   tmp_lrat_chain = std::move (lrat_chain);
@@ -730,6 +834,9 @@ void Internal::add_external_clause (int propagated_elit,
 // Recursively calls 'learn_external_reason_clause' to explain every
 // backward reachable externally propagated literal starting from 'ilit'.
 //
+// If 'exteagerrecalc' is off, only the current level's assignments are
+// forced to be explained.
+//
 void Internal::explain_reason (int ilit, Clause *reason, int &open) {
   if (!opts.exteagerreasons)
     return;
@@ -749,11 +856,12 @@ void Internal::explain_reason (int ilit, Clause *reason, int &open) {
       continue;
     assert (val (other) < 0);
     assert (v.level <= level);
-    if (v.reason == external_reason) {
-      v.reason = learn_external_reason_clause (-other, 0, true);
+    if (var (other).reason == external_reason) {
+      Clause *res = learn_external_reason_clause (-other, 0, true);
+      var (other).reason = res;
     }
-    if (v.level && v.reason) {
-      f.seen = true;
+    if (var (other).level && var (other).reason) {
+      flags (other).seen = true;
       open++;
     }
   }
@@ -805,7 +913,7 @@ void Internal::explain_external_propagations () {
       break;
   }
   assert (!open);
-
+  
   if (!opts.exteagerrecalc) {
     for (auto lit : seen_lits) {
       Flags &f = flags (lit);
@@ -874,7 +982,6 @@ Clause *Internal::learn_external_reason_clause (int ilit,
                                       // unobserving during conflict
 
   stats.up_cb_prop_explain++;
-
   int elit = 0;
   if (!falsified_elit) {
     assert (!fixed (ilit));
@@ -887,22 +994,41 @@ Clause *Internal::learn_external_reason_clause (int ilit,
   // propagator can add them as an explicit unforgettable external
   // clause or set 'are_reasons_forgettable' to false.
   ext_clause_forgettable = external->propagator.are_reasons_forgettable;
-  LOG ("ilit: %d, elit: %d", ilit, elit);
+  LOG ("ilit: %d, elit: %d trail: %d", ilit, elit, var(ilit).trail);
+  
+  size_t poo_size_before = poop_trail.size();
+
   add_external_clause (elit, no_backtrack);
 
 #ifndef NDEBUG
+  int ilit_level = var(ilit).level;
+  if (ilit_level < level && poo_size_before < poop_trail.size()) {
+    // Readjust the level of the freshly introduced observepropagate variables
+    if (!poo_size_before) poo_size_before = 1; // elem 0 is dummy
+    
+    for (size_t i = poo_size_before; i < poop_trail.size(); ++i) {
+      assert(var(poop_trail[i]).level <= ilit_level);
+    }
+  }
+
   if (!falsified_elit && newest_clause) {
     // Check if external propagation is correct wrt to the topological order
     // defined by the trail. In case it is a falsified external propagation
     // step, the order does not matter, the reason simply supposed to be a
     // falsified clause.
     const int propagated_ilit = ilit;
-    for (auto const reason_ilit : *newest_clause) {
-      assert (var (reason_ilit).trail <= var (propagated_ilit).trail);
+
+    if (var (propagated_ilit).trail >= 0) {
+      for (auto const reason_ilit : *newest_clause) {
+        assert (var (reason_ilit).trail <= var (propagated_ilit).trail);
+      }
+    } else {
+      // We are in conflict analysis and lemma lifting introduced some poo
+      assert(conflict || observe_and_prop_allowed);
     }
   }
 #endif
-
+  LOG(newest_clause,"new learned external clause:");
   return newest_clause;
 }
 
@@ -1146,7 +1272,7 @@ bool Internal::external_check_solution () {
     // because fixed variables are internally not necessarily observed
     // anymore.
     if (trail_changed) {
-      notify_model_trail.clear();
+      notify_model_trail.clear ();
       external->reset_extended ();
       external->extend ();
       // printf ("trail changed %b\n", trail_changed);
@@ -1172,21 +1298,26 @@ bool Internal::external_check_solution () {
     forced_backt_allowed = true;
     size_t assigned = num_assigned;
     int level_before = level;
+    int vars_before = stats.variables_original;
     LOG_INTERACTION_START (cb_check_found_model);
     bool is_consistent = external->propagator.check_found_model (
         external->propagator.data, notify_model_trail.data (),
         notify_model_trail.size ());
     LOG_INTERACTION_RETURN (cb_check_found_model, is_consistent);
-    // We do not delete the model, in case the trail does not change, we 
+    // We do not delete the model, in case the trail does not change, we
     // need to re-send it to the propagator
-    //notify_model_trail.clear ();
+    // notify_model_trail.clear ();
     stats.up_cb++;
     forced_backt_allowed = false;
 
     if (num_assigned != assigned || level != level_before ||
-        propagated < trail.size ()) {
+        propagated < trail.size () || vars_before < stats.variables_original) {
       // In case an external forced backtracking was performed, the CDCL
       // loop needs to continue without further checks of the model.
+      // In case the user introduced new variables, they are not assigned yet 
+      // by the model, so the CDCL loop needs to continue without further
+      // checks of the model.
+      LOG ("External solution checking changed the trail or declared new variables.");
       trail_changed = true;
       return false;
     }
@@ -1211,9 +1342,8 @@ bool Internal::external_check_solution () {
       level_before = level;
       assigned = num_assigned;
       add_external_clause (0);
-      trail_changed =
-          (num_assigned != assigned || level != level_before ||
-           propagated < trail.size ());
+      trail_changed = (num_assigned != assigned || level != level_before ||
+                       propagated < trail.size ());
       added_new_clauses = true;
       // printf ("trail changed %b\n", trail_changed);
 
@@ -1268,8 +1398,9 @@ void Internal::notify_assignments () {
 
   if (notified >= end_of_trail)
     return;
-
-  LOG ("notify external propagator about new assignments");
+#ifdef LOGGING
+  LOG (notification_trail,"notify external propagator about new assignments");
+#endif
   assert (notification_trail.empty ());
 
   while (notified < end_of_trail) {
@@ -1311,6 +1442,8 @@ void Internal::notify_assignments () {
 void Internal::connect_propagator () {
   if (level)
     backtrack_without_updating_phases ();
+  if (relevanttab.size () < vsize)
+    enlarge_zero (relevanttab, vsize);
 }
 
 /*----------------------------------------------------------------------------*/
